@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const inventory = require('./inventory');
 
 function createApp({ pool }) {
   const app = express();
@@ -16,17 +17,16 @@ function createApp({ pool }) {
     }
   });
 
-  // Endpoints from DESIGN.md. Handlers are added in the next step.
-  const notImplemented = (req, res) => {
-    res.status(501).json({ error: 'NOT_IMPLEMENTED' });
-  };
+  app.post('/inventory/receive', inventory.receive);
+  app.post('/inventory/pick', inventory.pick);
+  app.post('/inventory/move', inventory.move);
+  app.get('/inventory/:bin', inventory.getBin);
+  app.get('/transactions/:bin', inventory.getTransactions);
 
-  app.post('/inventory/receive', notImplemented);
-  app.post('/inventory/pick', notImplemented);
-  app.post('/inventory/move', notImplemented);
-  app.get('/inventory/:bin', notImplemented);
-  app.get('/transactions/:bin', notImplemented);
-  app.get('/stream/inventory', notImplemented);
+  // SSE stream — implemented in a later step.
+  app.get('/stream/inventory', (req, res) => {
+    res.status(501).json({ error: 'NOT_IMPLEMENTED' });
+  });
 
   app.use((req, res) => {
     res.status(404).json({ error: 'NOT_FOUND' });
@@ -36,6 +36,9 @@ function createApp({ pool }) {
   app.use((err, req, res, next) => {
     if (err.type === 'entity.parse.failed') {
       return res.status(400).json({ error: 'INVALID_JSON' });
+    }
+    if (err.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'PAYLOAD_TOO_LARGE' });
     }
     console.error('Unhandled error:', err);
     return res.status(500).json({ error: 'INTERNAL_ERROR' });

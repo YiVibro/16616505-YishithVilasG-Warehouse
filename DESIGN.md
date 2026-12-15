@@ -8,23 +8,23 @@
 |---|---|
 | `POST /inventory/receive` | Receive `quantity` of `product_id` + `batch_id` into a bin |
 | `POST /inventory/pick` | Pick `quantity` of `product_id` + `batch_id` from a bin; optional `order_id` |
-| `POST /inventory/move` | Move `quantity` from `source_bin` to `dest_bin` |
+| `POST /inventory/move` | Move `quantity` from `from_bin` to `to_bin` |
 | `GET /inventory/:bin` | Current stock in a bin — plain `SELECT` |
 | `GET /transactions/:bin` | Ledger history for a bin (as source or destination, including `REJECTED` rows, filterable by `status`) — plain `SELECT` |
 | `GET /stream/inventory` | SSE stream of committed inventory events |
 
-**Request body (write endpoints):** `transaction_id`, `operator_id`, `product_id`, `batch_id`, `quantity`, `source_bin` / `dest_bin` or `bin` as the endpoint requires, optional `order_id` (PICK only), optional `client_ts`. Validation rules are in `ASSUMPTIONS.md`.
+**Request body (write endpoints):** `transaction_id`, `operator_id`, `product_id`, `batch_id`, `quantity`, `bin` (RECEIVE, PICK) or `from_bin` / `to_bin` (MOVE — stored as `source_bin` / `dest_bin` in the ledger), optional `order_id` (PICK only), optional `client_ts`. Validation rules are in `ASSUMPTIONS.md`.
 
 **Write path (every `POST /inventory/receive`, `/pick`, `/move`)**
 
+Each write runs on one pooled client, with `BEGIN` / `COMMIT` / `ROLLBACK` issued on that same client.
+
 1. Validate payload shape — no DB access. Malformed → `400`, nothing recorded.
 2. `BEGIN`.
-3. Apply the stock change with atomic conditional `UPDATE`s (§1, §4, §5). The statement either changes rows (→ `APPLIED` with post-state) or matches none (→ a rejection reason).
-4. `INSERT` one ledger row (`APPLIED` or `REJECTED`) containing `transaction_id`, `operator_id`, `order_id`, canonical `payload_hash` and the `response` body. `ON CONFLICT (transaction_id) DO NOTHING RETURNING ledger_id`.
-5. `COMMIT`.
-6. *After* commit: publish the SSE event on `/stream/inventory`, then return the stored response (`201` for `APPLIED`, `422` for `REJECTED`).
-
-If step 4 returns no row, the `transaction_id` was already committed by someone else: `ROLLBACK` (this undoes our step-3 stock change), load the existing ledger row, then either replay its stored response verbatim or return `409` (§2).
+3. One atomic SQL statement: lock the bin row(s) (`SELECT … FOR UPDATE`, alphabetically by `bin_id` for MOVE), apply the conditional `UPDATE`(s) (§1, §4, §5), and `INSERT` the final ledger row — `APPLIED` with the post-state, or `REJECTED` with a reason — carrying `transaction_id`, `operator_id`, `order_id`, canonical `payload_hash` and the `response` body. The `INSERT` uses `ON CONFLICT (transaction_id) DO NOTHING RETURNING …`. The ledger is append-only, so there is no pending row to finalise later: claim, stock change and result are written together.
+4. A ledger row came back → `COMMIT`, then return the stored response (`201` for `APPLIED`; `409` with `reason` for `REJECTED`). Rejections are committed rows just like successes.
+5. No row came back → the `transaction_id` was already used: `ROLLBACK` (this undoes the stock change from step 3), load the existing ledger row, and replay its stored response verbatim (`Idempotent-Replay: true`, same status and body) if the `payload_hash` matches, or return `409 IDEMPOTENCY_CONFLICT` if it differs (§2).
+6. *After* commit: publish the SSE event on `/stream/inventory` (stream not yet built); rollbacks and replays emit nothing.
 
 ---
 
@@ -50,14 +50,14 @@ The application never reads quantity to decide whether to write; the `WHERE` cla
 ## 2. Idempotency
 
 - `ledger.transaction_id` is `UNIQUE`. The ledger row is written in the **same transaction** as the stock change, so stock and outcome commit or roll back together.
-- **Concurrent duplicates:** both requests may execute the `UPDATE`. The first commits. The second's `INSERT … ON CONFLICT DO NOTHING` blocks on the unique index until the first commits, then returns no row. The second rolls back (its stock change is undone) and returns the stored original response. Net effect: applied once.
+- **Concurrent duplicates:** both requests execute the same statement. The first takes the row lock, inserts the ledger row and commits. The second waits (on the bin row lock or the unique index), then its `INSERT … ON CONFLICT DO NOTHING` returns no row. It rolls back (its stock change is undone) and returns the stored original response. Net effect: applied once.
 - **Retry after a lost response:** the `INSERT` conflicts, the transaction rolls back, and the stored response is returned with the same status and body (header `Idempotent-Replay: true`).
 - **Same `transaction_id`, different payload:** `payload_hash` differs → `409 Conflict`, no state change. The hash is SHA-256 over canonical JSON of the semantic fields (`type`, `operator_id`, `source_bin`, `dest_bin`, `product_id`, `batch_id`, `quantity`, `order_id`; absent `order_id` normalized to null). `client_ts` is excluded so a retry with a fresh timestamp is still a replay.
 - **Rejections are ledger rows too**, so retrying a rejected id returns the same rejection. Because the replay path rolls back its own stock change, a rejected id can never "become" applied later, even if stock has since arrived.
 
 ## 3. Offline conflict: "Pick 20" arrives after the bin was emptied
 
-The bin has `quantity = 0`, so the conditional `UPDATE` matches 0 rows (`0 < 20`). The read classifies `INSUFFICIENT_STOCK`; the handler inserts a ledger row `status = REJECTED, reason = INSUFFICIENT_STOCK` (with `operator_id`, `order_id`, payload hash and response) and commits. Stock is untouched, so it can never go negative.
+The bin has `quantity = 0`, so the conditional `UPDATE` matches 0 rows (`0 < 20`). The same statement classifies `INSUFFICIENT_STOCK` (an empty bin is always insufficient stock, not a batch mismatch) and inserts a ledger row `status = REJECTED, reason = INSUFFICIENT_STOCK` (with `operator_id`, `order_id`, payload hash and response), which is committed and returned as `409`. Stock is untouched, so it can never go negative.
 
 Rejections are stored, so retries replay the same rejection instead of re-evaluating. A supervisor reconciles via `GET /transactions/:bin` filtered to rejected rows and tells the operator to re-scan; a fresh attempt after restock uses a **new** `transaction_id`. Minor edge: the reason is classified after the failed write, so a receipt committing in that instant could mislabel the reason — it never affects stock.
 
