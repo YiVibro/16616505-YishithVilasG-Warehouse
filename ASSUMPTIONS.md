@@ -32,7 +32,7 @@
 ### Consistency and delivery
 - **Server time is the official time.** `server_ts` is PostgreSQL's `clock_timestamp()` at ledger insert. Ordering, audit and dashboard display use server time. `client_ts` is informational only.
 - **Idempotency comparison covers semantic fields only:** `type`, `operator_id`, `source_bin`, `dest_bin`, `product_id`, `batch_id`, `quantity`, `order_id`. Everything else (including `client_ts` and plant/warehouse/zone) is ignored for hash comparison.
-- **Replays are byte-identical in body and status code**, with an `Idempotent-Replay: true` response header. `409` is returned only when the hash differs.
+- **Replays are byte-identical in body and status code**, with an `Idempotent-Replay: true` response header. A stored business rejection is returned as `422` with its `reason` (and replayed as `422`). `409 IDEMPOTENCY_CONFLICT` is returned only when the hash differs.
 - **Reads see committed data as of the query's snapshot.** A GET that races an in-flight write may not include it; it will include it on the next read.
 - **SSE (`GET /stream/inventory`) is a live, best-effort hint, not the system of record.** There is no server-side replay or cursor: events can be missed during a disconnect or a crash between commit and emit, and duplicates are possible. On connect and on every reconnect the dashboard re-reads `GET /inventory/:bin` for the true state (and `GET /transactions/:bin` for exact history).
 

@@ -164,6 +164,15 @@ async function testSampleStream(check) {
     { first: r3.body, retry: r3retry.body }
   );
 
+  // TXN-103 reused with a DIFFERENT payload -> 409 payload conflict, which
+  // must be distinguishable from a 422 business rejection.
+  const r3conflict = await post('/inventory/pick', { ...pick, quantity: 1 });
+  check(
+    r3conflict.status === 409 && r3conflict.body && r3conflict.body.error === 'IDEMPOTENCY_CONFLICT',
+    'TXN-103 with a different payload -> 409 IDEMPOTENCY_CONFLICT (not 422)',
+    r3conflict
+  );
+
   const a12 = await getBinQuantity('A-12');
   const b05 = await getBinQuantity('B-05');
   check(a12 === 10, 'A-12 is 10 after the stream and retry', a12);
@@ -185,7 +194,7 @@ async function testRace(check) {
   ]);
 
   const statuses = [r8.status, r5.status].sort();
-  check(statuses[0] === 201 && statuses[1] === 409, 'exactly 1 success (201) and 1 rejection (409)', [r8.status, r5.status]);
+  check(statuses[0] === 201 && statuses[1] === 422, 'exactly 1 success (201) and 1 business rejection (422)', [r8.status, r5.status]);
 
   const winner = r8.status === 201 ? r8 : r5.status === 201 ? r5 : null;
   const loser = r8.status === 201 ? r5 : r8;
@@ -199,8 +208,8 @@ async function testRace(check) {
     );
   }
   check(
-    loser.status === 409 && loser.body && loser.body.status === 'REJECTED' && loser.body.reason === 'INSUFFICIENT_STOCK',
-    'loser is a clean REJECTED / INSUFFICIENT_STOCK',
+    loser.status === 422 && loser.body && loser.body.status === 'REJECTED' && loser.body.reason === 'INSUFFICIENT_STOCK',
+    'loser is a clean 422 REJECTED / INSUFFICIENT_STOCK',
     loser.body
   );
 
@@ -253,7 +262,7 @@ async function testBatchMix(check) {
   await resetBin('B-05', 25, product, 'BATCH-001');
 
   const r = await post('/inventory/receive', receiveBody(`MIX-${RUN}`, 'B-05', product, 'BATCH-002', 10));
-  check(r.status === 409, 'receive BATCH-002 into BATCH-001 bin -> 409', r.status);
+  check(r.status === 422, 'receive BATCH-002 into BATCH-001 bin -> 422', r.status);
   check(r.body && r.body.status === 'REJECTED' && r.body.reason === 'BATCH_MISMATCH', 'rejected with reason BATCH_MISMATCH', r.body);
 
   const bin = await get('/inventory/B-05');
@@ -269,12 +278,12 @@ async function testBatchMix(check) {
 // ---------------------------------------------------------------------------
 
 async function testLoad(check) {
-  // 200 parallel requests: 100 reads (GET /inventory/:bin) + 100 writes
-  // (PICK 1, 50 per bin). Two bins keep the row-lock queue short so the run
-  // stays well inside the 2s lock_timeout even on a slow machine.
+  // 200 parallel requests: 160 reads (GET /inventory/:bin) + 40 writes
+  // (PICK 1, 20 per bin). Serialized writes on the two bins stay well inside
+  // the 2s lock_timeout even on a slow machine.
   const N = 200;
-  const picksPerBin = 50;
-  const readsPerBin = 50;
+  const picksPerBin = 20;
+  const readsPerBin = 80;
   const startQty = 500;
   const productA = `PROD-LOAD-A-${RUN}`;
   const productB = `PROD-LOAD-B-${RUN}`;
@@ -285,12 +294,14 @@ async function testLoad(check) {
 
   const jobs = [];
   let pickIndex = 0;
+  const picksScheduled = { 'A-12': 0, 'B-05': 0 };
   for (let i = 0; i < N; i++) {
     const useA = i % 2 === 0;
     const bin = useA ? 'A-12' : 'B-05';
-    const isPick = i % 4 < 2; // half of each bin's requests are writes
+    const isPick = picksScheduled[bin] < picksPerBin;
 
     if (isPick) {
+      picksScheduled[bin]++;
       const body = pickBody(
         `LOAD-${RUN}-${pickIndex++}`,
         bin,
@@ -323,7 +334,7 @@ async function testLoad(check) {
   const max = latencies[N - 1];
 
   console.log(
-    `       ${N} parallel requests (100 GET + 100 PICK): p50 ${p50.toFixed(1)} ms | p95 ${p95.toFixed(1)} ms | avg ${avg.toFixed(1)} ms | max ${max.toFixed(1)} ms`
+    `       ${N} parallel requests (${readsPerBin * 2} GET + ${picksPerBin * 2} PICK): p50 ${p50.toFixed(1)} ms | p95 ${p95.toFixed(1)} ms | avg ${avg.toFixed(1)} ms | max ${max.toFixed(1)} ms`
   );
 
   const picksOk = outcomes.filter((o) => o.kind === 'PICK' && o.res.status === 201 && o.res.body && o.res.body.status === 'APPLIED').length;

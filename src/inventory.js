@@ -388,8 +388,11 @@ SELECT status, response, server_ts FROM ledger_insert
 // Transaction runner: one client, BEGIN / COMMIT / ROLLBACK on that client.
 // ---------------------------------------------------------------------------
 
+// APPLIED -> 201 Created. A stored business rejection -> 422 Unprocessable
+// Content (distinct from 409 IDEMPOTENCY_CONFLICT for a reused transaction_id
+// with a different payload).
 function httpStatusFor(ledgerStatus) {
-  return ledgerStatus === 'APPLIED' ? 201 : 409;
+  return ledgerStatus === 'APPLIED' ? 201 : 422;
 }
 
 // SSE events describe the bin state AFTER the committed change:
