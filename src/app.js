@@ -2,6 +2,7 @@
 
 const express = require('express');
 const inventory = require('./inventory');
+const events = require('./events');
 
 function createApp({ pool }) {
   const app = express();
@@ -22,11 +23,7 @@ function createApp({ pool }) {
   app.post('/inventory/move', inventory.move);
   app.get('/inventory/:bin', inventory.getBin);
   app.get('/transactions/:bin', inventory.getTransactions);
-
-  // SSE stream — implemented in a later step.
-  app.get('/stream/inventory', (req, res) => {
-    res.status(501).json({ error: 'NOT_IMPLEMENTED' });
-  });
+  app.get('/stream/inventory', events.streamInventory);
 
   app.use((req, res) => {
     res.status(404).json({ error: 'NOT_FOUND' });

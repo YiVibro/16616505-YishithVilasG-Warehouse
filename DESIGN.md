@@ -24,7 +24,7 @@ Each write runs on one pooled client, with `BEGIN` / `COMMIT` / `ROLLBACK` issue
 3. One atomic SQL statement: lock the bin row(s) (`SELECT … FOR UPDATE`, alphabetically by `bin_id` for MOVE), apply the conditional `UPDATE`(s) (§1, §4, §5), and `INSERT` the final ledger row — `APPLIED` with the post-state, or `REJECTED` with a reason — carrying `transaction_id`, `operator_id`, `order_id`, canonical `payload_hash` and the `response` body. The `INSERT` uses `ON CONFLICT (transaction_id) DO NOTHING RETURNING …`. The ledger is append-only, so there is no pending row to finalise later: claim, stock change and result are written together.
 4. A ledger row came back → `COMMIT`, then return the stored response (`201` for `APPLIED`; `409` with `reason` for `REJECTED`). Rejections are committed rows just like successes.
 5. No row came back → the `transaction_id` was already used: `ROLLBACK` (this undoes the stock change from step 3), load the existing ledger row, and replay its stored response verbatim (`Idempotent-Replay: true`, same status and body) if the `payload_hash` matches, or return `409 IDEMPOTENCY_CONFLICT` if it differs (§2).
-6. *After* commit: publish the SSE event on `/stream/inventory` (stream not yet built); rollbacks and replays emit nothing.
+6. *After* commit: if the operation was freshly `APPLIED`, publish the SSE event(s) on `/stream/inventory`; rollbacks, replays and rejections emit nothing.
 
 ---
 
@@ -99,9 +99,9 @@ No code path issues `UPDATE` or `DELETE` on `ledger`. **Built now:** a `BEFORE U
 ## 7. Dashboard reads and SSE
 
 - **GET reads:** `GET /inventory/:bin` and `GET /transactions/:bin` are plain `SELECT`s, no locks, no `FOR UPDATE`. MVCC gives each query a consistent snapshot of committed data; readers never block writers and writers never block readers.
-- **SSE:** handlers publish to an in-process `EventEmitter` only **after** `COMMIT` resolves. Rollback, replay and `409` emit nothing. `GET /stream/inventory` sends each committed event with `id = ledger_id` and a compact summary (type, status, reason, bins, product, batch, qty, `operator_id`, `server_ts`).
+- **SSE:** `GET /stream/inventory` is a `text/event-stream` response per connected client. Handlers publish `{ bin, product_id, batch_id, quantity, transaction_id, ts }` to an in-process `EventEmitter` only **after** `COMMIT` has resolved for a fresh `APPLIED` operation. `quantity` (and `product_id` / `batch_id`) are the bin's state after the commit; `ts` is the ledger row's `server_ts`. RECEIVE and PICK emit one event for the bin; MOVE emits two events, source bin first then destination bin, sharing `transaction_id` and `ts`. ROLLBACK, replays, `409` conflicts and `REJECTED` rows (no stock change) emit nothing. A `: heartbeat` comment frame is sent to every client every 15 seconds.
 - **SSE is a live hint only.** There is no server-side history or cursor replay on the stream: events during a disconnect or between a commit and an emit are simply missed. On connect and on every reconnect, the dashboard re-reads `GET /inventory/:bin` for the true state (and `GET /transactions/:bin` if it needs the exact history). The ledger table, not the stream, is the source of truth.
-- In-process pub/sub is sufficient because there is a single API instance; a second instance would need `LISTEN/NOTIFY` or an outbox.
+- **Single instance:** in-process publish/subscribe is sufficient because there is one API process. If more than one instance were run, each would only see its own commits; fan-out across instances would need PostgreSQL `LISTEN/NOTIFY` (each instance `LISTEN`s for new ledger rows and re-publishes to its SSE clients) or a transactional outbox polled from the ledger.
 
 ## 8. Data model
 

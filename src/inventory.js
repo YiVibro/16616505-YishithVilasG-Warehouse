@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { pool } = require('./db');
+const { publishCommittedEvents } = require('./events');
 
 const MAX_ID_LEN = 64;
 const MAX_QUANTITY = 1_000_000_000;
@@ -205,9 +206,9 @@ ledger_insert AS (
          $8::timestamptz
     FROM outcome o
   ON CONFLICT (transaction_id) DO NOTHING
-  RETURNING status, response
+  RETURNING status, response, server_ts
 )
-SELECT status, response FROM ledger_insert
+SELECT status, response, server_ts FROM ledger_insert
 `;
 
 const PICK_SQL = `
@@ -274,9 +275,9 @@ ledger_insert AS (
          $9::timestamptz
     FROM outcome o
   ON CONFLICT (transaction_id) DO NOTHING
-  RETURNING status, response
+  RETURNING status, response, server_ts
 )
-SELECT status, response FROM ledger_insert
+SELECT status, response, server_ts FROM ledger_insert
 `;
 
 const MOVE_SQL = `
@@ -378,9 +379,9 @@ ledger_insert AS (
          $9::timestamptz
     FROM outcome o
   ON CONFLICT (transaction_id) DO NOTHING
-  RETURNING status, response
+  RETURNING status, response, server_ts
 )
-SELECT status, response FROM ledger_insert
+SELECT status, response, server_ts FROM ledger_insert
 `;
 
 // ---------------------------------------------------------------------------
@@ -391,7 +392,52 @@ function httpStatusFor(ledgerStatus) {
   return ledgerStatus === 'APPLIED' ? 201 : 409;
 }
 
-async function runOperation(sql, values, transactionId, hash) {
+// SSE events describe the bin state AFTER the committed change:
+//   RECEIVE / PICK -> one event for the bin
+//   MOVE           -> two events, source bin first then destination bin
+// quantity is the resulting quantity in that bin; product_id / batch_id are
+// null when the bin is now empty. ts is the ledger row's server_ts.
+function buildAppliedEvents(type, response, serverTs) {
+  const ts = (serverTs instanceof Date ? serverTs : new Date(serverTs)).toISOString();
+  const transaction_id = response.transaction_id;
+
+  if (type === 'MOVE') {
+    const fromQty = response.from_bin_quantity;
+    const toQty = response.to_bin_quantity;
+    return [
+      {
+        bin: response.from_bin,
+        product_id: fromQty === 0 ? null : response.product_id,
+        batch_id: fromQty === 0 ? null : response.batch_id,
+        quantity: fromQty,
+        transaction_id,
+        ts,
+      },
+      {
+        bin: response.to_bin,
+        product_id: response.product_id,
+        batch_id: response.batch_id,
+        quantity: toQty,
+        transaction_id,
+        ts,
+      },
+    ];
+  }
+
+  const quantity = response.bin_quantity;
+  return [
+    {
+      bin: response.bin,
+      product_id: quantity === 0 ? null : response.product_id,
+      batch_id: quantity === 0 ? null : response.batch_id,
+      quantity,
+      transaction_id,
+      ts,
+    },
+  ];
+}
+
+async function runOperation(type, sql, values, transactionId, hash) {
   const client = await pool.connect();
   let result;
 
@@ -404,11 +450,16 @@ async function runOperation(sql, values, transactionId, hash) {
     const { rows } = await client.query(sql, values);
 
     if (rows.length > 0) {
+      // COMMIT must resolve before any SSE event is built or published.
       await client.query('COMMIT');
+      const row = rows[0];
       result = {
-        httpStatus: httpStatusFor(rows[0].status),
-        body: rows[0].response,
+        httpStatus: httpStatusFor(row.status),
+        body: row.response,
         replayed: false,
+        // Only a fresh APPLIED commit mutates stock. REJECTED rows change
+        // nothing, so they emit no event.
+        events: row.status === 'APPLIED' ? buildAppliedEvents(type, row.response, row.server_ts) : [],
       };
     } else {
       // The transaction_id already existed. Undo anything this transaction
@@ -495,11 +546,15 @@ const receive = handler(async (req, res) => {
   const p = parseReceive(req.body);
   const hash = payloadHash('RECEIVE', p.operator_id, null, p.bin, p.product_id, p.batch_id, p.quantity, null);
   const result = await runOperation(
+    'RECEIVE',
     RECEIVE_SQL,
     [p.bin, p.quantity, p.product_id, p.batch_id, p.transaction_id, p.operator_id, hash, p.client_ts],
     p.transaction_id,
     hash
   );
+  // runOperation only returns events after a fresh APPLIED COMMIT; replays,
+  // rejections, conflicts and rollbacks carry none.
+  publishCommittedEvents(result.events);
   return sendResult(res, result);
 });
 
@@ -507,11 +562,13 @@ const pick = handler(async (req, res) => {
   const p = parsePick(req.body);
   const hash = payloadHash('PICK', p.operator_id, p.bin, null, p.product_id, p.batch_id, p.quantity, p.order_id);
   const result = await runOperation(
+    'PICK',
     PICK_SQL,
     [p.bin, p.quantity, p.product_id, p.batch_id, p.transaction_id, p.operator_id, p.order_id, hash, p.client_ts],
     p.transaction_id,
     hash
   );
+  publishCommittedEvents(result.events);
   return sendResult(res, result);
 });
 
@@ -519,11 +576,13 @@ const move = handler(async (req, res) => {
   const p = parseMove(req.body);
   const hash = payloadHash('MOVE', p.operator_id, p.from_bin, p.to_bin, p.product_id, p.batch_id, p.quantity, null);
   const result = await runOperation(
+    'MOVE',
     MOVE_SQL,
     [p.from_bin, p.to_bin, p.product_id, p.batch_id, p.quantity, p.transaction_id, p.operator_id, hash, p.client_ts],
     p.transaction_id,
     hash
   );
+  publishCommittedEvents(result.events);
   return sendResult(res, result);
 });
 
